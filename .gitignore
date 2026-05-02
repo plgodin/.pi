@@ -1,0 +1,8 @@
+bin/
+node_modules/
+sessions/
+teammates-runtime/
+
+auth.json
+settings.json
+
