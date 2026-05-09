@@ -10,6 +10,8 @@ const COLLECTION = "pi-memory";
 const DAILY_PATH = path.join(MEMORY_DIR, "daily-context.md");
 const LOG_PATH = path.join(MEMORY_DIR, "log.md");
 const DAILY_CUSTOM_TYPE = "pi-memory-context";
+const MEMORY_SEARCH_EMBED_TOP_K = 5;
+const MEMORY_SEARCH_EMBED_MAX_BYTES = 20_000;
 
 const sectionSchema = StringEnum(["completed", "decisions", "notes"] as const);
 const searchModeSchema = StringEnum(["query", "search", "vsearch"] as const);
@@ -27,6 +29,32 @@ type MemorySearchInput = {
 	limit?: number;
 	minScore?: number;
 	mode?: "query" | "search" | "vsearch";
+};
+type MemorySearchResult = {
+	docid?: string;
+	score?: number;
+	file?: string;
+	title?: string;
+	context?: string;
+	snippet?: string;
+};
+type EmbeddedMemoryDocument = {
+	file: string;
+	title?: string;
+	score?: number;
+	bytes: number;
+	content: string;
+};
+type SkippedMemoryDocument = {
+	file: string;
+	reason: string;
+};
+type MemorySearchDetails = {
+	args: string[];
+	results?: MemorySearchResult[];
+	embeddedDocuments?: EmbeddedMemoryDocument[];
+	skippedDocuments?: SkippedMemoryDocument[];
+	embeddedBytes?: number;
 };
 type MemoryAppendDailyInput = {
 	section: "completed" | "decisions" | "notes";
@@ -205,6 +233,111 @@ async function refreshIndex(pi: ExtensionAPI, embed: "auto" | "force" | "skip" =
 	return parts.join("\n\n");
 }
 
+function parseMemorySearchResults(output: string): MemorySearchResult[] {
+	const parsed = JSON.parse(output) as unknown;
+	if (!Array.isArray(parsed)) return [];
+	return parsed.filter((item): item is MemorySearchResult => item !== null && typeof item === "object");
+}
+
+function formatBytes(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+	return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatScore(score: number | undefined): string {
+	return typeof score === "number" ? `${Math.round(score * 100)}%` : "n/a";
+}
+
+function decodePathSegment(value: string): string {
+	try {
+		return decodeURIComponent(value);
+	} catch {
+		return value;
+	}
+}
+
+function isInsideMemoryDir(candidate: string): boolean {
+	const relative = path.relative(MEMORY_DIR, candidate);
+	return relative === "" || (!relative.startsWith("..") && !path.isAbsolute(relative));
+}
+
+function memoryFilePathFromResult(file: string): string | undefined {
+	const clean = file.replace(/^@/, "");
+	const qmdPrefix = `qmd://${COLLECTION}/`;
+	if (clean.startsWith(qmdPrefix)) {
+		const rel = decodePathSegment(clean.slice(qmdPrefix.length));
+		const candidate = path.resolve(MEMORY_DIR, rel);
+		return isInsideMemoryDir(candidate) ? candidate : undefined;
+	}
+	if (path.isAbsolute(clean)) {
+		const candidate = path.resolve(clean);
+		return isInsideMemoryDir(candidate) ? candidate : undefined;
+	}
+	return undefined;
+}
+
+async function embedTopMemoryDocuments(results: MemorySearchResult[]): Promise<{
+	embeddedDocuments: EmbeddedMemoryDocument[];
+	skippedDocuments: SkippedMemoryDocument[];
+	embeddedBytes: number;
+}> {
+	const embeddedDocuments: EmbeddedMemoryDocument[] = [];
+	const skippedDocuments: SkippedMemoryDocument[] = [];
+	const seenPaths = new Set<string>();
+	let embeddedBytes = 0;
+
+	for (const result of results) {
+		if (embeddedDocuments.length >= MEMORY_SEARCH_EMBED_TOP_K) break;
+		const ref = result.file ?? result.docid ?? result.title ?? "unknown";
+		if (!result.file) {
+			skippedDocuments.push({ file: ref, reason: "no file path in search result" });
+			continue;
+		}
+
+		const filePath = memoryFilePathFromResult(result.file);
+		if (!filePath) {
+			skippedDocuments.push({ file: ref, reason: "file is not inside the memory directory" });
+			continue;
+		}
+		if (filePath === DAILY_PATH) {
+			skippedDocuments.push({ file: ref, reason: "daily-context.md is already injected into every turn" });
+			continue;
+		}
+		if (path.extname(filePath) !== ".md") {
+			skippedDocuments.push({ file: ref, reason: "not a Markdown memory document" });
+			continue;
+		}
+		if (seenPaths.has(filePath)) continue;
+		seenPaths.add(filePath);
+
+		let content: string;
+		try {
+			content = await fs.readFile(filePath, "utf8");
+		} catch (error) {
+			skippedDocuments.push({ file: ref, reason: error instanceof Error ? error.message : String(error) });
+			continue;
+		}
+
+		const bytes = Buffer.byteLength(content, "utf8");
+		if (embeddedBytes + bytes > MEMORY_SEARCH_EMBED_MAX_BYTES) {
+			skippedDocuments.push({ file: ref, reason: `would exceed ${formatBytes(MEMORY_SEARCH_EMBED_MAX_BYTES)} embedded document cap` });
+			continue;
+		}
+
+		embeddedDocuments.push({
+			file: result.file,
+			title: result.title,
+			score: result.score,
+			bytes,
+			content,
+		});
+		embeddedBytes += bytes;
+	}
+
+	return { embeddedDocuments, skippedDocuments, embeddedBytes };
+}
+
 function stableMemoryRules(): string {
 	return `
 
@@ -245,30 +378,107 @@ function cleanSnippet(snippet: string): string {
 		.slice(0, 220);
 }
 
+function formatSearchResultLabel(item: MemorySearchResult): string {
+	const label = item.file ?? item.title ?? item.docid ?? "unknown";
+	return `${label} ${formatScore(item.score)}`;
+}
+
+function formatMemorySearchResponse(
+	params: MemorySearchInput,
+	mode: string,
+	results: MemorySearchResult[],
+	embeddedDocuments: EmbeddedMemoryDocument[],
+	skippedDocuments: SkippedMemoryDocument[],
+	embeddedBytes: number,
+): string {
+	const lines = [
+		"[PI MEMORY SEARCH]",
+		`Query: ${params.query}`,
+		...(params.intent ? [`Intent: ${params.intent}`] : []),
+		`Mode: ${mode}`,
+		`Results: ${results.length}`,
+		"",
+	];
+
+	if (results.length === 0) {
+		lines.push("No matching memory documents found.", "[/PI MEMORY SEARCH]");
+		return lines.join("\n");
+	}
+
+	lines.push("Ranked results:");
+	for (const [index, result] of results.entries()) {
+		const label = result.file ?? result.title ?? result.docid ?? "unknown";
+		const parts = [`${index + 1}. ${label}`, `score=${formatScore(result.score)}`];
+		if (result.title && result.title !== label) parts.push(`title=${result.title}`);
+		if (result.docid) parts.push(`docid=${result.docid}`);
+		lines.push(parts.join(" | "));
+		if (result.snippet) lines.push(`   snippet: ${cleanSnippet(result.snippet)}`);
+	}
+
+	lines.push(
+		"",
+		`Embedded documents: ${embeddedDocuments.length} of up to ${MEMORY_SEARCH_EMBED_TOP_K} non-daily results (${formatBytes(embeddedBytes)} / ${formatBytes(MEMORY_SEARCH_EMBED_MAX_BYTES)} cap).`,
+	);
+	const notableSkips = skippedDocuments.filter((item) => item.reason.includes("daily-context") || item.reason.includes("cap"));
+	for (const item of notableSkips) lines.push(`Skipped ${item.file}: ${item.reason}.`);
+
+	for (const [index, doc] of embeddedDocuments.entries()) {
+		lines.push(
+			"",
+			`===== BEGIN EMBEDDED MEMORY DOCUMENT ${index + 1}: ${doc.file} =====`,
+			`Title: ${doc.title ?? "(untitled)"}`,
+			`Score: ${formatScore(doc.score)}`,
+			`Size: ${formatBytes(doc.bytes)}`,
+			"",
+			doc.content.trimEnd(),
+			`===== END EMBEDDED MEMORY DOCUMENT ${index + 1}: ${doc.file} =====`,
+		);
+	}
+
+	lines.push("[/PI MEMORY SEARCH]");
+	return lines.join("\n");
+}
+
+function detailsResults(result: unknown): MemorySearchResult[] | undefined {
+	const details = (result as { details?: MemorySearchDetails })?.details;
+	return Array.isArray(details?.results) ? details.results : undefined;
+}
+
 function formatCompactSearchResult(
 	result: unknown,
 	expanded: boolean,
 	theme: { fg: (name: string, text: string) => string; bold: (text: string) => string },
 ): string {
-	const text = getToolTextContent(result).trim();
-	if (!text) return theme.fg("muted", "memory_search: no output");
-	try {
-		const parsed = JSON.parse(text) as Array<{ file?: string; score?: number; title?: string; snippet?: string }>;
-		if (!Array.isArray(parsed)) return theme.fg("muted", "memory_search: returned non-list JSON");
-		if (parsed.length === 0) return `${theme.fg("toolTitle", theme.bold("memory_search"))} ${theme.fg("muted", "0 results")}`;
-		const max = expanded ? parsed.length : 3;
-		const lines = [`${theme.fg("toolTitle", theme.bold("memory_search"))} ${theme.fg("muted", `${parsed.length} result${parsed.length === 1 ? "" : "s"}`)}`];
-		for (const item of parsed.slice(0, max)) {
-			const score = typeof item.score === "number" ? ` ${Math.round(item.score * 100)}%` : "";
-			lines.push(`• ${item.file ?? item.title ?? "unknown"}${theme.fg("dim", score)}`);
-			if (expanded && item.snippet) lines.push(theme.fg("dim", `  ${cleanSnippet(item.snippet)}`));
+	let parsed = detailsResults(result);
+	const details = (result as { details?: MemorySearchDetails })?.details;
+	if (!parsed) {
+		const text = getToolTextContent(result).trim();
+		if (!text) return theme.fg("muted", "memory_search: no output");
+		try {
+			const json = JSON.parse(text) as unknown;
+			if (Array.isArray(json)) parsed = json as MemorySearchResult[];
+		} catch {
+			const firstLine = text.split("\n").find(Boolean) ?? text;
+			return `${theme.fg("toolTitle", theme.bold("memory_search"))} ${theme.fg("muted", firstLine.slice(0, 160))}`;
 		}
-		if (!expanded && parsed.length > 3) lines.push(theme.fg("dim", `… ${parsed.length - 3} more; Ctrl+O to expand snippets`));
-		return lines.join("\n");
-	} catch {
-		const firstLine = text.split("\n").find(Boolean) ?? text;
-		return `${theme.fg("toolTitle", theme.bold("memory_search"))} ${theme.fg("muted", firstLine.slice(0, 160))}`;
 	}
+	if (!parsed) return theme.fg("muted", "memory_search: returned non-list output");
+	if (parsed.length === 0) return `${theme.fg("toolTitle", theme.bold("memory_search"))} ${theme.fg("muted", "0 results")}`;
+
+	const embeddedCount = details?.embeddedDocuments?.length ?? 0;
+	const embeddedLabel = embeddedCount > 0 ? `, embedded ${embeddedCount} doc${embeddedCount === 1 ? "" : "s"}` : "";
+	const max = expanded ? parsed.length : 3;
+	const lines = [`${theme.fg("toolTitle", theme.bold("memory_search"))} ${theme.fg("muted", `${parsed.length} result${parsed.length === 1 ? "" : "s"}${embeddedLabel}`)}`];
+	for (const item of parsed.slice(0, max)) {
+		lines.push(`• ${formatSearchResultLabel(item)}`);
+		if (expanded && item.snippet) lines.push(theme.fg("dim", `  ${cleanSnippet(item.snippet)}`));
+	}
+	if (expanded && embeddedCount > 0) {
+		const embeddedBytes = details?.embeddedBytes ?? 0;
+		lines.push(theme.fg("dim", `Embedded ${embeddedCount} document${embeddedCount === 1 ? "" : "s"}, ${formatBytes(embeddedBytes)} total.`));
+	}
+	if (!expanded && parsed.length > 3) lines.push(theme.fg("dim", `… ${parsed.length - 3} more; Ctrl+O to expand snippets`));
+	return lines.join("\n");
 }
 
 export default function piMemoryExtension(pi: ExtensionAPI) {
@@ -333,9 +543,9 @@ export default function piMemoryExtension(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "memory_search",
 		label: "Memory Search",
-		description: "Search Pi persistent memory using QMD hybrid query by default. Use when prior context, preferences, project history, decisions, or remembered information may matter.",
-		promptSnippet: "Search persistent Pi memory with QMD query",
-		promptGuidelines: ["Use memory_search liberally when prior user/project context may be relevant; it defaults to qmd query over the pi-memory collection."],
+		description: "Search Pi persistent memory using QMD hybrid query by default. Returns ranked snippets plus full contents for the top five non-daily memory documents, capped at 20 KB.",
+		promptSnippet: "Search persistent Pi memory with QMD query and embedded top documents",
+		promptGuidelines: ["Use memory_search liberally when prior user/project context may be relevant; it defaults to qmd query over the pi-memory collection and embeds top matching documents."],
 		parameters: memorySearchParameters,
 		renderResult(result, { expanded }, theme) {
 			return new Text(formatCompactSearchResult(result, expanded, theme), 0, 0);
@@ -350,7 +560,12 @@ export default function piMemoryExtension(pi: ExtensionAPI) {
 			const args = [mode, query, "-c", COLLECTION, "--json", "-n", String(params.limit ?? 8)];
 			if (params.minScore !== undefined) args.push("--min-score", String(params.minScore));
 			const output = await runQmd(pi, args);
-			return { content: [{ type: "text", text: output }], details: { args } };
+			const results = parseMemorySearchResults(output);
+			const { embeddedDocuments, skippedDocuments, embeddedBytes } = await embedTopMemoryDocuments(results);
+			return {
+				content: [{ type: "text", text: formatMemorySearchResponse(params, mode, results, embeddedDocuments, skippedDocuments, embeddedBytes) }],
+				details: { args, results, embeddedDocuments, skippedDocuments, embeddedBytes },
+			};
 		},
 	});
 
