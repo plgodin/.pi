@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=_wt-lib.sh
+. "$SCRIPT_DIR/_wt-lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: wt-info [path] [--base origin/main]
+
+Show inferred worktree status, branch, PR, and active-worktree instructions.
+EOF
+}
+
+path="."
+base="origin/main"
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base)
+      [ "$#" -ge 2 ] || wt_die "--base requires a value"
+      base="$2"; shift 2 ;;
+    -h|--help)
+      usage; exit 0 ;;
+    --*)
+      wt_die "unknown option: $1" ;;
+    *)
+      path="$1"; shift ;;
+  esac
+done
+
+repo="$(wt_repo_toplevel "$path")"
+branch="$(wt_current_branch "$repo")"
+head="$(git -C "$repo" rev-parse --short HEAD)"
+status_count="$(wt_status_count "$repo")"
+main="$(wt_main_worktree "$repo")"
+
+printf 'Worktree: %s\n' "$repo"
+printf 'Main worktree: %s\n' "$main"
+printf 'Branch: %s\n' "$branch"
+printf 'HEAD: %s\n' "$head"
+
+if [ "$status_count" = "0" ]; then
+  printf 'Status: clean\n'
+else
+  printf 'Status: dirty (%s changed file(s))\n' "$status_count"
+  git -C "$repo" status --short
+fi
+
+if git -C "$repo" rev-parse --verify "$base^{commit}" >/dev/null 2>&1; then
+  counts="$(git -C "$repo" rev-list --left-right --count "$base...HEAD")"
+  behind="$(printf '%s' "$counts" | awk '{print $1}')"
+  ahead="$(printf '%s' "$counts" | awk '{print $2}')"
+  printf 'Compared to %s: ahead %s, behind %s\n' "$base" "$ahead" "$behind"
+else
+  printf 'Compared to %s: base ref not found locally\n' "$base"
+fi
+
+upstream="$(git -C "$repo" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null || true)"
+if [ -n "$upstream" ]; then
+  printf 'Upstream: %s\n' "$upstream"
+fi
+
+pr="$(wt_pr_summary "$repo" "$branch")"
+if [ -n "$pr" ]; then
+  printf 'PR: %s\n' "$pr"
+else
+  printf 'PR: none found or gh unavailable\n'
+fi
+
+if [ "$repo" = "$main" ]; then
+  cat <<EOF
+
+This is the primary/main worktree. For task isolation, create a sibling worktree with wt-new
+and use that sibling path as ACTIVE_WORKTREE before editing.
+EOF
+else
+  wt_print_activation "$repo" "$branch"
+fi

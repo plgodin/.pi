@@ -1,0 +1,99 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=_wt-lib.sh
+. "$SCRIPT_DIR/_wt-lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: wt-list [options]
+
+List git worktrees for the current repository and infer branch/dirty/PR state.
+
+Options:
+  --no-pr       Do not query GitHub CLI for PRs
+  -h, --help    Show this help
+EOF
+}
+
+show_pr=1
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --no-pr)
+      show_pr=0; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    --*)
+      wt_die "unknown option: $1" ;;
+    *)
+      wt_die "unexpected argument: $1" ;;
+  esac
+done
+
+repo="$(wt_repo_toplevel .)"
+
+emit() {
+  local wt_path="$1"
+  local wt_head="$2"
+  local wt_branch_ref="$3"
+  [ -n "$wt_path" ] || return 0
+
+  local branch dirty pr
+  branch="$(wt_branch_from_ref "$wt_branch_ref")"
+  dirty="$(wt_status_count "$wt_path" 2>/dev/null || printf '?')"
+
+  printf '%s\n' "$wt_path"
+  printf '  branch: %s\n' "$branch"
+  printf '  head: %s\n' "${wt_head:-unknown}"
+  if [ "$dirty" = "0" ]; then
+    printf '  status: clean\n'
+  else
+    printf '  status: dirty (%s changed file(s))\n' "$dirty"
+  fi
+
+  if [ "$show_pr" -eq 1 ]; then
+    pr="$(wt_pr_summary "$wt_path" "$branch")"
+    if [ -n "$pr" ]; then
+      printf '  pr: %s\n' "$pr"
+    fi
+  fi
+  printf '\n'
+}
+
+wt_path=""
+wt_head=""
+wt_branch_ref=""
+
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    worktree\ *)
+      if [ -n "$wt_path" ]; then
+        emit "$wt_path" "$wt_head" "$wt_branch_ref"
+      fi
+      wt_path="${line#worktree }"
+      wt_head=""
+      wt_branch_ref=""
+      ;;
+    HEAD\ *)
+      wt_head="${line#HEAD }"
+      ;;
+    branch\ *)
+      wt_branch_ref="${line#branch }"
+      ;;
+    "")
+      if [ -n "$wt_path" ]; then
+        emit "$wt_path" "$wt_head" "$wt_branch_ref"
+        wt_path=""
+        wt_head=""
+        wt_branch_ref=""
+      fi
+      ;;
+  esac
+done <<EOF
+$(git -C "$repo" worktree list --porcelain)
+EOF
+
+if [ -n "$wt_path" ]; then
+  emit "$wt_path" "$wt_head" "$wt_branch_ref"
+fi

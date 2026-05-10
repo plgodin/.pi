@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=_wt-lib.sh
+. "$SCRIPT_DIR/_wt-lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: wt-clean [options]
+
+Find and optionally remove safe, clean worktree cleanup candidates.
+
+Default candidates:
+  - clean worktrees whose HEAD is merged into origin/main
+  - clean worktrees whose GitHub PR is MERGED
+
+Options:
+  --apply              Actually remove candidates (default is dry-run)
+  --delete-branches    Delete local branch after removing the worktree
+  --base <ref>         Merge target for ancestry checks (default: origin/main)
+  --root <dir>         Restrict to worktrees under this root (default: <repo>-worktrees)
+  --include-closed     Also candidate clean worktrees whose PR is CLOSED unmerged
+  --stale-days <n>     Also candidate clean worktrees whose latest commit is at least n days old
+  --no-fetch           Do not fetch before checking
+  -h, --help           Show this help
+
+Examples:
+  wt-clean
+  wt-clean --apply --delete-branches
+  wt-clean --include-closed --stale-days 30
+EOF
+}
+
+apply=0
+delete_branches=0
+base="origin/main"
+root=""
+include_closed=0
+stale_days=""
+fetch=1
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --apply)
+      apply=1; shift ;;
+    --delete-branches)
+      delete_branches=1; shift ;;
+    --base)
+      [ "$#" -ge 2 ] || wt_die "--base requires a value"
+      base="$2"; shift 2 ;;
+    --root)
+      [ "$#" -ge 2 ] || wt_die "--root requires a value"
+      root="$2"; shift 2 ;;
+    --include-closed)
+      include_closed=1; shift ;;
+    --stale-days)
+      [ "$#" -ge 2 ] || wt_die "--stale-days requires a value"
+      stale_days="$2"; shift 2 ;;
+    --no-fetch)
+      fetch=0; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    --*)
+      wt_die "unknown option: $1" ;;
+    *)
+      wt_die "unexpected argument: $1" ;;
+  esac
+done
+
+repo="$(wt_repo_toplevel .)"
+main="$(wt_main_worktree "$repo")"
+if [ -z "$root" ]; then
+  root="$(wt_default_root "$repo")"
+fi
+case "$root" in
+  /*) ;;
+  *) root="$(pwd)/$root" ;;
+esac
+if [ ! -d "$root" ]; then
+  printf 'No worktree root found: %s\n' "$root"
+  exit 0
+fi
+root="$(cd "$root" && pwd)"
+
+if [ "$fetch" -eq 1 ]; then
+  wt_fetch_remote "$repo" "$(wt_remote_from_base "$base")"
+fi
+
+git -C "$repo" worktree prune >/dev/null 2>&1 || true
+
+now="$(date +%s)"
+candidates=0
+removed=0
+skipped=0
+
+consider() {
+  local wt_path="$1"
+  local wt_branch_ref="$2"
+  local branch dirty reason pr_state_line pr_state pr_merged_at pr_url last age
+
+  [ -n "$wt_path" ] || return 0
+  [ "$wt_path" != "$main" ] || return 0
+
+  case "$wt_path" in
+    "$root"/*) ;;
+    *) return 0 ;;
+  esac
+
+  branch="$(wt_branch_from_ref "$wt_branch_ref")"
+  case "$branch" in
+    main|master|"(detached)") return 0 ;;
+  esac
+
+  dirty="$(wt_status_count "$wt_path" 2>/dev/null || printf '?')"
+  if [ "$dirty" != "0" ]; then
+    printf 'skip dirty: %s (%s changed file(s))\n' "$wt_path" "$dirty"
+    skipped=$((skipped + 1))
+    return 0
+  fi
+
+  reason=""
+
+  if git -C "$wt_path" rev-parse --verify "$base^{commit}" >/dev/null 2>&1 && \
+     git -C "$wt_path" merge-base --is-ancestor HEAD "$base" >/dev/null 2>&1; then
+    reason="HEAD merged into $base"
+  fi
+
+  pr_state_line="$(wt_pr_state_line "$wt_path" "$branch")"
+  if [ -n "$pr_state_line" ]; then
+    pr_state="$(printf '%s' "$pr_state_line" | awk -F '\t' '{print $1}')"
+    pr_merged_at="$(printf '%s' "$pr_state_line" | awk -F '\t' '{print $2}')"
+    pr_url="$(printf '%s' "$pr_state_line" | awk -F '\t' '{print $3}')"
+    if [ "$pr_state" = "MERGED" ] || [ -n "$pr_merged_at" ]; then
+      reason="PR merged: $pr_url"
+    elif [ "$include_closed" -eq 1 ] && [ "$pr_state" = "CLOSED" ]; then
+      reason="PR closed: $pr_url"
+    fi
+  fi
+
+  if [ -z "$reason" ] && [ -n "$stale_days" ]; then
+    last="$(git -C "$wt_path" log -1 --format=%ct 2>/dev/null || printf '%s' "$now")"
+    age=$(( (now - last) / 86400 ))
+    if [ "$age" -ge "$stale_days" ]; then
+      reason="stale ${age}d since latest commit"
+    fi
+  fi
+
+  if [ -z "$reason" ]; then
+    return 0
+  fi
+
+  candidates=$((candidates + 1))
+  if [ "$apply" -eq 1 ]; then
+    printf 'remove: %s\n  branch: %s\n  reason: %s\n' "$wt_path" "$branch" "$reason"
+    git -C "$repo" worktree remove "$wt_path"
+    if [ "$delete_branches" -eq 1 ] && git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
+      git -C "$repo" branch -D "$branch" || true
+    fi
+    removed=$((removed + 1))
+  else
+    printf 'candidate: %s\n  branch: %s\n  reason: %s\n\n' "$wt_path" "$branch" "$reason"
+  fi
+}
+
+wt_path=""
+wt_branch_ref=""
+
+while IFS= read -r line || [ -n "$line" ]; do
+  case "$line" in
+    worktree\ *)
+      if [ -n "$wt_path" ]; then
+        consider "$wt_path" "$wt_branch_ref"
+      fi
+      wt_path="${line#worktree }"
+      wt_branch_ref=""
+      ;;
+    branch\ *)
+      wt_branch_ref="${line#branch }"
+      ;;
+    "")
+      if [ -n "$wt_path" ]; then
+        consider "$wt_path" "$wt_branch_ref"
+        wt_path=""
+        wt_branch_ref=""
+      fi
+      ;;
+  esac
+done <<EOF
+$(git -C "$repo" worktree list --porcelain)
+EOF
+
+if [ -n "$wt_path" ]; then
+  consider "$wt_path" "$wt_branch_ref"
+fi
+
+if [ "$apply" -eq 1 ]; then
+  printf '\nRemoved %s worktree(s). Skipped %s dirty worktree(s).\n' "$removed" "$skipped"
+else
+  printf 'Dry run: %s cleanup candidate(s). Skipped %s dirty worktree(s). Re-run with --apply to remove.\n' "$candidates" "$skipped"
+fi

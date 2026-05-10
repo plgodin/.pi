@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=_wt-lib.sh
+. "$SCRIPT_DIR/_wt-lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: wt-finish [path] [options]
+
+Rebase a clean task worktree, run optional checks, push, and optionally create/report a PR.
+
+Options:
+  --base <ref>          Rebase base (default: origin/main)
+  --remote <name>       Push/fetch remote (default: inferred from base, usually origin)
+  --no-fetch            Do not fetch before rebase
+  --no-rebase           Do not rebase
+  --checks <command>    Run checks after rebase, e.g. "npm run lint && npm run typecheck"
+  --checks auto         Auto-run npm check/lint+typecheck/test when available
+  --no-checks           Skip checks (default unless --checks is provided)
+  --no-push             Do not push
+  --pr                  Create/report a GitHub PR for the branch
+  --draft               Create a draft PR when creating a new PR
+  --title <title>       PR title when creating a new PR
+  --body <body>         PR body when creating a new PR
+  --body-file <file>    PR body file when creating a new PR
+  -h, --help            Show this help
+
+Examples:
+  wt-finish /path/to/wt --checks "npm run lint && npm run typecheck" --pr --draft
+  wt-finish . --checks auto --pr
+EOF
+}
+
+path="."
+base="origin/main"
+remote=""
+fetch=1
+rebase=1
+checks=""
+push=1
+create_pr=0
+draft=0
+title=""
+body=""
+body_file=""
+path_set=0
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base)
+      [ "$#" -ge 2 ] || wt_die "--base requires a value"
+      base="$2"; shift 2 ;;
+    --remote)
+      [ "$#" -ge 2 ] || wt_die "--remote requires a value"
+      remote="$2"; shift 2 ;;
+    --no-fetch)
+      fetch=0; shift ;;
+    --no-rebase)
+      rebase=0; shift ;;
+    --checks)
+      [ "$#" -ge 2 ] || wt_die "--checks requires a value"
+      checks="$2"; shift 2 ;;
+    --no-checks)
+      checks=""; shift ;;
+    --no-push)
+      push=0; shift ;;
+    --pr)
+      create_pr=1; shift ;;
+    --draft)
+      draft=1; shift ;;
+    --title)
+      [ "$#" -ge 2 ] || wt_die "--title requires a value"
+      title="$2"; shift 2 ;;
+    --body)
+      [ "$#" -ge 2 ] || wt_die "--body requires a value"
+      body="$2"; shift 2 ;;
+    --body-file)
+      [ "$#" -ge 2 ] || wt_die "--body-file requires a value"
+      body_file="$2"; shift 2 ;;
+    -h|--help)
+      usage; exit 0 ;;
+    --*)
+      wt_die "unknown option: $1" ;;
+    *)
+      if [ "$path_set" -eq 1 ]; then
+        wt_die "unexpected extra argument: $1"
+      fi
+      path="$1"; path_set=1; shift ;;
+  esac
+done
+
+repo="$(wt_repo_toplevel "$path")"
+branch="$(wt_current_branch "$repo")"
+[ "$branch" != "(detached)" ] || wt_die "cannot finish a detached HEAD worktree"
+case "$branch" in
+  main|master) wt_die "refusing to finish protected branch: $branch" ;;
+esac
+
+if [ -z "$remote" ]; then
+  remote="$(wt_remote_from_base "$base")"
+fi
+
+if ! wt_is_clean "$repo"; then
+  wt_die "worktree is dirty; commit, stash, or revert changes before finishing: $repo"
+fi
+
+printf 'Worktree: %s\n' "$repo"
+printf 'Branch: %s\n' "$branch"
+printf 'Base: %s\n' "$base"
+
+if [ "$fetch" -eq 1 ]; then
+  wt_fetch_remote "$repo" "$remote"
+fi
+
+if [ "$rebase" -eq 1 ]; then
+  git -C "$repo" rev-parse --verify "$base^{commit}" >/dev/null 2>&1 || wt_die "base ref not found: $base"
+  git -C "$repo" rebase "$base"
+fi
+
+run_auto_checks() {
+  if [ ! -f "$repo/package.json" ] || ! command -v node >/dev/null 2>&1; then
+    wt_note "auto checks: no package.json or node unavailable; skipping"
+    return 0
+  fi
+
+  if (cd "$repo" && node -e 'const p=require("./package.json"); process.exit(p.scripts && p.scripts.check ? 0 : 1)'); then
+    (cd "$repo" && npm run check)
+    return 0
+  fi
+
+  if (cd "$repo" && node -e 'const p=require("./package.json"); process.exit(p.scripts && p.scripts.lint && p.scripts.typecheck ? 0 : 1)'); then
+    (cd "$repo" && npm run lint && npm run typecheck)
+    return 0
+  fi
+
+  if (cd "$repo" && node -e 'const p=require("./package.json"); process.exit(p.scripts && p.scripts.test ? 0 : 1)'); then
+    (cd "$repo" && npm test)
+    return 0
+  fi
+
+  wt_note "auto checks: no check, lint+typecheck, or test npm script found; skipping"
+}
+
+if [ -n "$checks" ]; then
+  if [ "$checks" = "auto" ]; then
+    run_auto_checks
+  else
+    (cd "$repo" && eval "$checks")
+  fi
+fi
+
+if [ "$push" -eq 1 ]; then
+  if git -C "$repo" ls-remote --exit-code --heads "$remote" "$branch" >/dev/null 2>&1; then
+    git -C "$repo" push --force-with-lease "$remote" "$branch"
+  else
+    git -C "$repo" push -u "$remote" "$branch"
+  fi
+fi
+
+if [ "$create_pr" -eq 1 ]; then
+  wt_has_gh || wt_die "gh CLI is required for --pr"
+  existing="$(wt_pr_summary "$repo" "$branch")"
+  if [ -n "$existing" ]; then
+    printf 'Existing PR: %s\n' "$existing"
+  else
+    base_ref="$(wt_base_ref_name "$base")"
+    args=(pr create --base "$base_ref" --head "$branch")
+    if [ "$draft" -eq 1 ]; then args+=(--draft); fi
+    if [ -n "$title" ]; then args+=(--title "$title"); fi
+    if [ -n "$body_file" ]; then
+      args+=(--body-file "$body_file")
+    elif [ -n "$body" ]; then
+      args+=(--body "$body")
+    else
+      args+=(--fill)
+    fi
+    (cd "$repo" && gh "${args[@]}")
+  fi
+fi
+
+printf '\nDone.\n'

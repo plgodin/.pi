@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
+# shellcheck source=_wt-lib.sh
+. "$SCRIPT_DIR/_wt-lib.sh"
+
+usage() {
+  cat <<'EOF'
+Usage: wt-new <slug> [options]
+
+Create a short-lived task worktree from a base ref.
+
+Options:
+  --base <ref>        Base ref to branch from (default: origin/main)
+  --root <dir>        Worktree root (default: sibling <repo>-worktrees directory)
+  --branch <name>     Branch name (default: pi/YYYYMMDD-<slug>)
+  --path <dir>        Exact worktree path (default: <root>/<slug>)
+  --no-fetch          Do not fetch before creating the worktree
+  --print-path        Print only the created worktree path on stdout
+  -h, --help          Show this help
+
+Examples:
+  wt-new lender-report-fixes
+  wt-new title-review-ai --base origin/main
+  wt-new api-cleanup --branch pi/custom-api-cleanup
+EOF
+}
+
+base="origin/main"
+root=""
+branch=""
+path=""
+fetch=1
+print_path=0
+slug=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --base)
+      [ "$#" -ge 2 ] || wt_die "--base requires a value"
+      base="$2"; shift 2 ;;
+    --root)
+      [ "$#" -ge 2 ] || wt_die "--root requires a value"
+      root="$2"; shift 2 ;;
+    --branch)
+      [ "$#" -ge 2 ] || wt_die "--branch requires a value"
+      branch="$2"; shift 2 ;;
+    --path)
+      [ "$#" -ge 2 ] || wt_die "--path requires a value"
+      path="$2"; shift 2 ;;
+    --no-fetch)
+      fetch=0; shift ;;
+    --print-path)
+      print_path=1; shift ;;
+    -h|--help)
+      usage; exit 0 ;;
+    --*)
+      wt_die "unknown option: $1" ;;
+    *)
+      if [ -n "$slug" ]; then
+        wt_die "unexpected extra argument: $1"
+      fi
+      slug="$1"; shift ;;
+  esac
+done
+
+[ -n "$slug" ] || { usage >&2; exit 2; }
+
+repo="$(wt_repo_toplevel .)"
+slug="$(wt_sanitize_slug "$slug")"
+[ -n "$slug" ] || wt_die "slug became empty after sanitization"
+
+if [ -z "$root" ]; then
+  root="$(wt_default_root "$repo")"
+fi
+root="$(wt_abs_dir "$root")"
+
+if [ -z "$branch" ]; then
+  branch="pi/$(date +%Y%m%d)-$slug"
+fi
+
+if [ -z "$path" ]; then
+  path="$root/$slug"
+fi
+
+case "$path" in
+  /*) ;;
+  *) path="$(pwd)/$path" ;;
+esac
+
+[ ! -e "$path" ] || wt_die "path already exists: $path"
+
+if git -C "$repo" show-ref --verify --quiet "refs/heads/$branch"; then
+  wt_die "local branch already exists: $branch"
+fi
+
+if [ "$fetch" -eq 1 ]; then
+  wt_fetch_remote "$repo" "$(wt_remote_from_base "$base")"
+fi
+
+git -C "$repo" rev-parse --verify "$base^{commit}" >/dev/null 2>&1 || wt_die "base ref not found: $base"
+
+if [ "$print_path" -eq 1 ]; then
+  git -C "$repo" worktree add -b "$branch" "$path" "$base" >&2
+  printf '%s\n' "$path"
+else
+  git -C "$repo" worktree add -b "$branch" "$path" "$base"
+  cat <<EOF
+Created worktree:
+  $path
+
+Branch:
+  $branch
+
+Base:
+  $base
+EOF
+  wt_print_activation "$path" "$branch"
+fi
